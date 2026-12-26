@@ -1,0 +1,64 @@
+name: Android APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: gothic_legacy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip the project
+        working-directory: .
+        run: unzip -q *.zip
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "17"}
+      - name: Install Godot and export templates
+        run: |
+          base=https://github.com/godotengine/godot/releases/download/4.3-stable
+          cd /tmp
+          wget -q $base/Godot_v4.3-stable_linux.x86_64.zip $base/Godot_v4.3-stable_export_templates.tpz
+          unzip -q Godot_v4.3-stable_linux.x86_64.zip
+          sudo mv Godot_v4.3-stable_linux.x86_64 /usr/local/bin/godot
+          mkdir -p ~/.local/share/godot/export_templates/4.3.stable
+          unzip -q -j Godot_v4.3-stable_export_templates.tpz -d ~/.local/share/godot/export_templates/4.3.stable
+      - name: Debug key and editor settings
+        run: |
+          keytool -genkeypair -keystore $HOME/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -validity 10000 -dname "CN=Android Debug"
+          mkdir -p ~/.config/godot
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/java_sdk_path = "%s"\nexport/android/android_sdk_path = "%s"\n' "$JAVA_HOME" "$ANDROID_HOME" > ~/.config/godot/editor_settings-4.3.tres
+      - name: Import
+        run: godot --headless --path . --import
+      - name: Tests
+        run: |
+          timeout 600 godot --headless --path . res://tests/smoke_test.tscn 2>&1 | tee test.log
+          timeout 120 godot --headless --path . res://tests/player_test.tscn 2>&1 | tee -a test.log
+          grep -q "Smoke test finished, failures: 0" test.log
+          grep -q "Player test finished, failures: 0" test.log
+          ! grep -E "SCRIPT ERROR|Parse Error" test.log
+      - name: Export APKs
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: /home/runner/debug.keystore
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+          KEY_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_USER: ${{ secrets.RELEASE_KEY_ALIAS }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          mkdir -p build
+          godot --headless --path . --export-debug Android build/gothic_legacy-debug.apk
+          test -s build/gothic_legacy-debug.apk
+          if [ -n "$KEY_B64" ]; then
+            echo "$KEY_B64" | base64 -d > /tmp/release.keystore
+            GODOT_ANDROID_KEYSTORE_RELEASE_PATH=/tmp/release.keystore godot --headless --path . --export-release Android build/gothic_legacy-release.apk
+            test -s build/gothic_legacy-release.apk
+          else
+            echo "::warning::No release keystore secret, so no release APK was built."
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gothic-legacy
+          path: |
+            gothic_legacy/build/*.apk
+            gothic_legacy/test.log
